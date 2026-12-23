@@ -171,7 +171,7 @@ struct PhoneSetup: View {
         case .finding:
             if let phoneCheck { return phoneCheck.rawValue + "… Keep SkyPhone open and your iPhone unlocked." }
             return preparingImage ? (preparationStep?.activity ?? "Connecting to your iPhone") + "… Keep this screen open and your iPhone unlocked." : "Keep Wi-Fi on. SkyPhone is checking the screen and touch controls."
-        case .ready: return "Your iPhone is connected. Screen sharing with OpenAI starts only when you start a live session."
+        case .ready: return "Your iPhone is connected. Screen sharing starts only when you start a live session."
         case .failed: return issue
         }
     }

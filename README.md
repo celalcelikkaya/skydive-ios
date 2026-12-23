@@ -15,11 +15,21 @@
 > **“Open Spotify and go to Your Library.”**<br>
 > **“Keep the music playing and open Calculator.”**
 
-SkyPhone lets you talk to your iPhone across apps. It shares the screen and microphone with OpenAI, then translates the assistant’s commands into taps, swipes, typing, and Home presses. Once you’ve installed and paired the app, you can unplug the Mac.
+SkyPhone lets you talk to your iPhone across apps. The assistant you choose sees the screen, and its commands become taps, swipes, typing, and Home presses. Once you’ve installed and paired the app, you can unplug the Mac.
 
 > [!NOTE]
 > **Unofficial iOS client**<br>
-> This independent project has no affiliation with or endorsement from OpenAI or Apple. It requires a ChatGPT account with SkyPhone access. The connection is experimental, and service changes can break sign-in or live sessions.
+> This independent project has no affiliation with or endorsement from OpenAI or Apple. It works with a Claude API key or a ChatGPT account with SkyPhone access. The connection is experimental, and service changes can break sign-in or live sessions.
+
+## Choose an assistant
+
+Open **Settings → Assistant** and pick **Claude** or **ChatGPT**.
+
+With Claude, iOS turns your voice into text, on the iPhone when your language supports it. Opening apps, scrolling, typing and tapping words you name need no key and cost nothing. For anything else, add a Claude API key. It stays in the iPhone’s Keychain, and usage is billed to your own account. Claude sees your screen only while it works on a request. It is instructed to ask before it sends, posts, buys or deletes anything. Say “stop” to cancel.
+
+You can speak English or Turkish, choose what the assistant calls you, and type a request instead of saying it.
+
+The steps below describe a ChatGPT session. With Claude, skip step 1.
 
 ## First session
 
@@ -60,6 +70,8 @@ cd skydive-ios
 cp Config/Local.xcconfig.example Config/Local.xcconfig
 ```
 
+For a free Apple account, run `python3 Scripts/configure-free-signing.py` before building and connect [LocalDevVPN](Docs/setup.md#while-an-agent-runs) on the iPhone.
+
 Set your unique bundle ID and team ID in the ignored local configuration.
 
 ```xcconfig
@@ -83,7 +95,7 @@ Direct launch is automatic when the app service is available. **Usage & history*
 ## Privacy and control
 
 > [!IMPORTANT]
-> **Start session** shares your microphone and entire screen, including visible notifications. Sharing starts with one tap once permissions are granted. Returning to the app keeps sharing active until you pause or stop.
+> **Start session** shares your entire screen, including visible notifications, with your chosen assistant. ChatGPT also receives your microphone. Sharing starts with one tap once permissions are granted. Returning to the app keeps sharing active until you pause or stop.
 
 - **Your controls** · Use **Settings → Ask next time I use the shortcut** to restore shortcut confirmation. Sign out in Settings to remove the saved ChatGPT session.
 - **Your data** · The local report records timings, command categories and outcomes. It excludes screenshots, audio, transcripts, typed text and coordinates. SkyPhone keeps the latest 20 reports on this iPhone, including start dates and build numbers. Use **Settings → Usage & history → Delete history** to clear them.

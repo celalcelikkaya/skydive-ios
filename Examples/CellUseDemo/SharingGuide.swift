@@ -20,7 +20,7 @@ struct SharingGuide: View {
                     Text("Wait for the countdown. If the panel stays open, tap outside it to return to SkyPhone.")
                     Text("Stop Sharing ends the session. Dismiss the panel and tap Start sharing in SkyPhone to try again.")
                 }
-                Text("Starting a session shares your microphone and entire screen, including visible notifications, with OpenAI.")
+                Text("Starting a session shares your microphone and entire screen, including visible notifications, with your chosen assistant.")
                     .font(.body).fixedSize(horizontal: false, vertical: true)
                 Button("Continue to screen sharing") { proceed(); dismiss() }
                     .buttonStyle(.borderedProminent).controlSize(.large)

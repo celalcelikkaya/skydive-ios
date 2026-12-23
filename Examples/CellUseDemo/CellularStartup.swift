@@ -85,7 +85,7 @@ struct CellularStartupView: View {
                         if !message.isEmpty { Text(message).font(.callout).foregroundStyle(.secondary) }
                         Spacer(minLength:16)
                         Text(ready
-                             ? "Starting a session shares your microphone and entire screen, including visible notifications, with OpenAI."
+                             ? "Starting a session shares your microphone and entire screen, including visible notifications, with your chosen assistant."
                              : "Airplane Mode interrupts calls. You can turn off Cellular Data instead, or join Wi-Fi.")
                             .font(.footnote).foregroundStyle(.secondary)
                         Button(action:proceed) {
