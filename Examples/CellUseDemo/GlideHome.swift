@@ -45,11 +45,30 @@ private struct PresentedReply: Identifiable {
     let text: String
 }
 
+// The ChatGPT account checks apply only while ChatGPT runs the session.
+@MainActor private struct AssistantGate {
+    let provider: AssistantProvider
+    let account: GlideAccount
+    private var chatGPT: Bool { provider == .chatGPT }
+    var signedIn: Bool { !chatGPT || account.signedIn }
+    var busy: Bool { chatGPT && account.busy }
+    var checkingAccess: Bool { chatGPT && account.checkingAccess }
+    var skydiveAccessDenied: Bool { chatGPT && account.skydiveAccessDenied }
+    var needsAccessDecision: Bool { chatGPT && account.needsAccessDecision }
+    var requiresAccessRecheck: Bool { chatGPT && account.requiresAccessRecheck }
+    var availability: SkydiveAvailability? { chatGPT ? account.availability : nil }
+    func needsInitialCheck(returning: Bool) -> Bool { chatGPT && account.needsInitialCheck(returning:returning) }
+}
+
 struct GlideHome: View {
     @State private var vpnChoice = VPNChoice(.session)
     @State private var model = ProbeModel()
     @State private var account = GlideAccount()
     @State private var live = GlideLive()
+    @AppStorage(AssistantProvider.key) private var provider = AssistantProvider.claude
+    @State private var typedRequest = ""
+    private var gate: AssistantGate { AssistantGate(provider:provider,account:account) }
+    private var assistantSetup: AssistantSetup? { provider == .claude ? AssistantSetup.current() : nil }
     @State private var sharingGuide = false
     @State private var continueFromGuide = false
     @AppStorage("glide.sawSharingGuide") private var sawGuide = false
@@ -61,8 +80,8 @@ struct GlideHome: View {
     private var hasPhone: Bool { returning || model.phoneReady }
     private var canStart: Bool { recovery == .none && hasPhone }
     private var resumingSetup: Bool {
-        recovery != .none && account.signedIn && !account.busy && !account.checkingAccess &&
-        !needsInitialCheck && !account.skydiveAccessDenied && !account.needsAccessDecision &&
+        recovery != .none && gate.signedIn && !gate.busy && !gate.checkingAccess &&
+        !needsInitialCheck && !gate.skydiveAccessDenied && !gate.needsAccessDecision &&
         !live.active && reconnect == nil && cellularStep == nil && !showVPNWarning
     }
     @State private var showAccessConfirmation = false
@@ -76,10 +95,10 @@ struct GlideHome: View {
     @State private var localTest = false
     @State private var restoreFailed = false
     @State private var finishingSetup = false
-    private var choosingLogin: Bool { !account.signedIn && !account.busy }
+    private var choosingLogin: Bool { !gate.signedIn && !gate.busy }
     private var connectedBeforeSetup: Bool {
-        account.signedIn && !hasPhone && recovery == .none && account.availability == .available && !account.checkingAccess &&
-        !account.skydiveAccessDenied && !account.needsAccessDecision && !live.active && reconnect == nil
+        gate.signedIn && !hasPhone && recovery == .none && gate.availability == .available && !gate.checkingAccess &&
+        !gate.skydiveAccessDenied && !gate.needsAccessDecision && !live.active && reconnect == nil
     }
     @State private var confirmAccountSwitch = false
     @State private var page: ApprovalPage?
@@ -98,11 +117,11 @@ struct GlideHome: View {
     private let ink = Color(red:0.09,green:0.16,blue:0.26)
     private let blue = Color(red:0.14,green:0.35,blue:0.88)
     private var needsInitialCheck: Bool {
-        account.needsInitialCheck(returning:returning)
+        gate.needsInitialCheck(returning:returning)
     }
 
     private func checkAccess(_ source: SkyPhoneAnalytics.AccessSource) async {
-        let after403 = account.requiresAccessRecheck
+        let after403 = gate.requiresAccessRecheck
         if let result = await account.checkAccess() {
             if source == .retry { live.clearSessionMessage() }
             SkyPhoneAnalytics.accessChecked(result,source:source,failure:account.accessFailure,after403:after403)
@@ -116,17 +135,17 @@ struct GlideHome: View {
     }
 
     private var showVPNWarning: Bool {
-        model.chatGPTUnreachable && !account.needsAccessDecision && !account.skydiveAccessDenied &&
-        !account.checkingAccess && !needsInitialCheck &&
-        !live.active && !account.busy && reconnect == nil && hasPhone && problem.isEmpty
+        provider == .chatGPT && model.chatGPTUnreachable && !gate.needsAccessDecision && !gate.skydiveAccessDenied &&
+        !gate.checkingAccess && !needsInitialCheck &&
+        !live.active && !gate.busy && reconnect == nil && hasPhone && problem.isEmpty
     }
 
     // A normal Stop or hangup clears the session message. Keep access and
     // VPN recovery focused on their own actions, even after an earlier failure.
     private var offerSessionTest: Bool {
-        guard hasPhone, account.signedIn, !account.busy, !account.checkingAccess,
-              !needsInitialCheck, !account.skydiveAccessDenied, !account.needsAccessDecision,
-              !account.requiresAccessRecheck, !showVPNWarning, cellularStep == nil,
+        guard hasPhone, gate.signedIn, !gate.busy, !gate.checkingAccess,
+              !needsInitialCheck, !gate.skydiveAccessDenied, !gate.needsAccessDecision,
+              !gate.requiresAccessRecheck, !showVPNWarning, cellularStep == nil,
               !live.active, reconnect == nil, !setup else { return false }
         if recovery != .none { return recovery == .verification }
         return problem.isEmpty ? !live.message.isEmpty : restoreFailed
@@ -140,7 +159,7 @@ struct GlideHome: View {
     }
 
     private var skipArrival: Bool {
-        account.checkingAccess || account.availability != nil ||
+        gate.checkingAccess || gate.availability != nil ||
         reduceMotion || textSize.isAccessibilitySize || showsReply || live.active ||
         reconnect != nil || settings || setup || share || SkydiveLaunch.shared.pending != nil
     }
@@ -163,15 +182,15 @@ struct GlideHome: View {
             return live.audioReady ? "Listening" : "Connecting…"
         }
         if live.active { return "Connecting…" }
-        if account.busy { return account.code.isEmpty ? "Connecting…" : "Approve on OpenAI" }
+        if gate.busy { return account.code.isEmpty ? "Connecting…" : "Approve on OpenAI" }
         if showVPNWarning { return "Check your connection" }
-        if !account.signedIn { return "Connect ChatGPT" }
-        if account.checkingAccess || needsInitialCheck { return "Checking Skydive access…" }
+        if !gate.signedIn { return "Connect ChatGPT" }
+        if gate.checkingAccess || needsInitialCheck { return "Checking Skydive access…" }
         if resumingSetup { return "Finish phone setup" }
         if connectedBeforeSetup { return "ChatGPT connected" }
-        if account.skydiveAccessDenied { return "Session declined" }
-        if account.availability == .unavailable { return "Skydive unavailable" }
-        if account.needsAccessDecision { return "Couldn’t verify access" }
+        if gate.skydiveAccessDenied { return "Session declined" }
+        if gate.availability == .unavailable { return "Skydive unavailable" }
+        if gate.needsAccessDecision { return "Couldn’t verify access" }
         return canStart ? "Ready to dive?" : "Connect this iPhone"
     }
     private var subtitle: String {
@@ -180,16 +199,16 @@ struct GlideHome: View {
         if resumingSetup { return recovery.guidance }
         if let issue = live.issue { return issue.hint }
         if live.active { return live.quietInput || live.paused ? live.message : live.note?.text ?? live.message }
-        if account.busy {
+        if gate.busy {
             if account.code.isEmpty { return "Finish signing in with OpenAI." }
             return copied ? "Paste the code on OpenAI’s page and approve. Tap Done to return." : "Copy the code and open OpenAI in one tap."
         }
-        if !account.signedIn {
+        if !gate.signedIn {
             return canStart ? "Choose the account you want to use with SkyPhone." : "Sign in to check your Skydive access."
         }
         if connectedBeforeSetup { return "Set up phone control to start using voice commands." }
-        if account.checkingAccess || needsInitialCheck { return "Your screen and microphone are off." }
-        if account.skydiveAccessDenied {
+        if gate.checkingAccess || needsInitialCheck { return "Your screen and microphone are off." }
+        if gate.skydiveAccessDenied {
             switch account.denialCheck {
             case .unavailable: return "Skydive isn’t available for this account right now. Switch accounts or check again later."
             case .unknown: return account.accessFailure?.hint ?? "Couldn’t verify Skydive access. Check your connection and try again."
@@ -197,17 +216,17 @@ struct GlideHome: View {
             default: return "ChatGPT declined this session (HTTP 403). Check Skydive access again or switch accounts."
             }
         }
-        if account.availability == .unavailable {
+        if gate.availability == .unavailable {
             return "Skydive isn’t available for this ChatGPT account right now. Switch accounts or check again later."
         }
-        if account.needsAccessDecision, let failure = account.accessFailure { return failure.hint }
-        if account.requiresAccessRecheck {
+        if gate.needsAccessDecision, let failure = account.accessFailure { return failure.hint }
+        if gate.requiresAccessRecheck {
             return "ChatGPT refused the session (HTTP 403). Try a network where ChatGPT works, then check access again."
         }
-        if account.needsAccessDecision {
+        if gate.needsAccessDecision {
             return "Check your connection and try again. If you continue, SkyPhone will verify access when you start a session."
         }
-        return canStart ? "ChatGPT can hear you and see your screen during a session." : "Set up screen sharing and touch control."
+        return canStart ? provider.sessionNotice : "Set up screen sharing and touch control."
     }
     private var showsReply: Bool {
         live.active && live.note != nil && live.issue == nil && !live.quietInput && !live.paused
@@ -215,22 +234,22 @@ struct GlideHome: View {
 
     private var actionTitle: String {
         if reconnect != nil { return "Cancel" }
-        if account.busy { return "Cancel sign-in" }
-        if !account.signedIn { return "Continue with ChatGPT" }
-        if account.checkingAccess || needsInitialCheck { return "Checking access…" }
-        if account.skydiveAccessDenied { return "Check access again" }
-        if account.availability == .unavailable { return "Switch ChatGPT account" }
-        if account.needsAccessDecision { return "Check again" }
+        if gate.busy { return "Cancel sign-in" }
+        if !gate.signedIn { return "Continue with ChatGPT" }
+        if gate.checkingAccess || needsInitialCheck { return "Checking access…" }
+        if gate.skydiveAccessDenied { return "Check access again" }
+        if gate.availability == .unavailable { return "Switch ChatGPT account" }
+        if gate.needsAccessDecision { return "Check again" }
         if recovery != .none { return "Resume setup" }
         return canStart ? "Start sharing" : "Set up phone control"
     }
 
     private func handleShortcut() {
         guard phase == .active, SkydiveLaunch.shared.consume() else { return }
-        guard cellularStep == nil, !live.active, reconnect == nil, !account.busy, !setup, !localTest,
+        guard cellularStep == nil, !live.active, reconnect == nil, !gate.busy, !setup, !localTest,
               !share, !explainNotifications, !resumeAfterNotifications, !inbox.presented, page == nil else { return }
         account.restoreIfNeeded()
-        guard !account.skydiveAccessDenied, !account.needsAccessDecision, !needsInitialCheck else { return }
+        guard !gate.skydiveAccessDenied, !gate.needsAccessDecision, !needsInitialCheck else { return }
         if settings {
             settings = false
             problem = canStart ? "Settings closed. Tap Start sharing when you’re ready." : ""
@@ -262,17 +281,17 @@ struct GlideHome: View {
 
     private func beginSharing(fromShortcut: Bool) {
         // Check access on the current network before starting phone or VPN setup.
-        if !account.signedIn {
+        if !gate.signedIn {
             // A shortcut may surface login but must never initiate authorization.
             if !fromShortcut { startLogin(usingCode:false) }
         }
-        else if account.checkingAccess || needsInitialCheck { return }
-        else if account.skydiveAccessDenied {
+        else if gate.checkingAccess || needsInitialCheck { return }
+        else if gate.skydiveAccessDenied {
             guard !fromShortcut else { return }
             Task { await recheckDeniedAccess() }
         }
-        else if account.availability == .unavailable { confirmAccountSwitch = true }
-        else if account.needsAccessDecision { Task { await checkAccess(.retry) } }
+        else if gate.availability == .unavailable { confirmAccountSwitch = true }
+        else if gate.needsAccessDecision { Task { await checkAccess(.retry) } }
         else if !canStart { problem = ""; setup = true }
         else if fromShortcut && !shortcutConsent { SkyPhoneAnalytics.gate(.share); share = true }
         else { startSession() }
@@ -307,8 +326,8 @@ struct GlideHome: View {
                     : "Once you’re back online, tap Start sharing again."
                 return
             }
-            guard account.signedIn, !account.checkingAccess, !account.busy,
-                  !account.skydiveAccessDenied, !account.needsAccessDecision, !needsInitialCheck,
+            guard gate.signedIn, !gate.checkingAccess, !gate.busy,
+                  !gate.skydiveAccessDenied, !gate.needsAccessDecision, !needsInitialCheck,
                   !model.backgrounded, !live.active else {
                 cellularStep = nil
                 problem = "If you went offline, turn off Airplane Mode or turn Cellular Data back on."
@@ -326,8 +345,8 @@ struct GlideHome: View {
                 }
                 if path == .cellular { model.allowCellularRestart() }
                 model.checkVPNReachability()
-                let meter = Task { await account.usage() }
-                live.start(model,account,meter:meter,tappedAt:ProcessInfo.processInfo.systemUptime)
+                let meter = Task { provider == .chatGPT ? await account.usage() : nil }
+                live.start(model,account,meter:meter,tappedAt:ProcessInfo.processInfo.systemUptime,assistant:assistantSetup)
                 return
             }
 
@@ -353,7 +372,7 @@ struct GlideHome: View {
             sharingGuide = true
             return
         }
-        guard reconnect == nil, !live.active, account.signedIn, !account.skydiveAccessDenied, !account.needsAccessDecision, !needsInitialCheck else { return }
+        guard reconnect == nil, !live.active, gate.signedIn, !gate.skydiveAccessDenied, !gate.needsAccessDecision, !needsInitialCheck else { return }
         problem = ""
         restoreFailed = false
         live.clearSessionMessage()
@@ -371,7 +390,7 @@ struct GlideHome: View {
             let tap = ProcessInfo.processInfo.systemUptime
             do {
                 guard !Task.isCancelled else { return }
-                let meter = Task { await account.usage() }
+                let meter = Task { provider == .chatGPT ? await account.usage() : nil }
                 do {
                     if try await !model.resumeCellularLink() {
                         try await model.restorePhone {
@@ -383,12 +402,12 @@ struct GlideHome: View {
                 }
                 catch { meter.cancel(); throw error }
                 guard !Task.isCancelled, phase == .active, !model.backgrounded,
-                      account.signedIn, !account.skydiveAccessDenied else {
+                      gate.signedIn, !gate.skydiveAccessDenied else {
                     meter.cancel()
                     if !model.closing { await model.stop() }
                     return
                 }
-                live.start(model,account,meter:meter,tappedAt:tap)
+                live.start(model,account,meter:meter,tappedAt:tap,assistant:assistantSetup)
             } catch {
                 guard !Task.isCancelled, !(error is CancellationError) else { return }
                 SkyPhoneAnalytics.gate(.blocked, reason:.restoreFailed)
@@ -477,13 +496,13 @@ struct GlideHome: View {
         GeometryReader { geo in
             let compact = geo.size.height < 690 || textSize >= .xxLarge
             let replySpacing = compact ? 20.0 : min(56,geo.size.height * 0.07)
-            let prioritizeVPNCheck = showVPNWarning && account.signedIn && model.possibleVPNConflict
+            let prioritizeVPNCheck = showVPNWarning && gate.signedIn && model.possibleVPNConflict
             let primaryTitle = prioritizeVPNCheck ? (model.checkingVPN ? "Checking…" : "Check again") : actionTitle
             let content = VStack(spacing:0) {
                 HStack(spacing:7) { Image("SkydiveMark").resizable().frame(width:23,height:23); Text("SkyPhone") }.font(.title2.bold()).padding(.top,compact ? 16 : 26)
                     .frame(maxWidth:.infinity)
                     .overlay(alignment:.topLeading) {
-                        if account.signedIn {
+                        if gate.signedIn {
                             Button { inbox.open() } label: {
                                 Image(systemName:"bubble.left.and.text.bubble.right").font(.title3).padding(12)
                             }.accessibilityLabel("Replies").padding(.top,14).disabled(reconnect != nil)
@@ -500,7 +519,7 @@ struct GlideHome: View {
                                 .frame(width:44,height:44)
                                 .contentShape(Rectangle())
                         }.accessibilityLabel("Settings")
-                        .padding(.top,14).disabled(account.busy || account.checkingAccess || reconnect != nil)
+                        .padding(.top,14).disabled(gate.busy || gate.checkingAccess || reconnect != nil)
                     }
                 if !showsReply {
                     Spacer(minLength:compact ? 12 : 30)
@@ -516,7 +535,7 @@ struct GlideHome: View {
                         }.accessibilityHidden(true)
                 } else {
                     SkydiveBloom(size:d,listening:live.streaming,
-                                 visible:!setup && !settings && page == nil && !share && !account.busy && !confirmAccountSwitch)
+                                 visible:!setup && !settings && page == nil && !share && !gate.busy && !confirmAccountSwitch)
                         .scaleEffect(reduceMotion ? 1 : (live.streaming ? 1.055 : (live.active || reconnect != nil ? 0.96 : 1)))
                         .animation(reduceMotion ? nil : .spring(duration:0.45,bounce:0.19),value:live.streaming)
                         .animation(reduceMotion ? nil : .easeInOut(duration:0.22),value:live.active || reconnect != nil)
@@ -526,7 +545,7 @@ struct GlideHome: View {
                                     .symbolRenderingMode(.palette).foregroundStyle(.white,Color(red:0.05,green:0.54,blue:0.35))
                                     .font(.system(size:d * 0.27)).padding(3).background(.white,in:Circle())
                                     .accessibilityHidden(true)
-                            } else if (account.skydiveAccessDenied || account.availability == .unavailable) && !live.active {
+                            } else if (gate.skydiveAccessDenied || gate.availability == .unavailable) && !live.active {
                                 let badgeSize = d * 0.23
                                 Image(systemName:"xmark")
                                     .font(.system(size:badgeSize * 0.39,weight:.bold))
@@ -574,7 +593,7 @@ struct GlideHome: View {
                         subtitleText
                     }
                 }.padding(.top,12)
-                if account.signedIn && account.skydiveAccessDenied && !account.busy &&
+                if gate.signedIn && gate.skydiveAccessDenied && !gate.busy &&
                     !live.active && reconnect == nil {
                     Link(
                         "See who can use Skydive",
@@ -603,10 +622,10 @@ struct GlideHome: View {
                     } label: {
                         Label("Copy code & open OpenAI",systemImage:"doc.on.doc")
                     }.buttonStyle(.borderedProminent)
-                } else if account.busy || account.checkingAccess {
+                } else if gate.busy || gate.checkingAccess {
                     ProgressView().padding(.top,16)
                 }
-                if !live.active && !account.busy && reconnect == nil {
+                if !live.active && !gate.busy && reconnect == nil {
                     if !problem.isEmpty { Text(problem).foregroundStyle(.red).padding(.top,16) }
                     else if showVPNWarning {
                         VPNRecoveryActions(model:model, showCheckAgain: !prioritizeVPNCheck) {
@@ -615,7 +634,7 @@ struct GlideHome: View {
                             Task { await model.stop() }
                         }
                     }
-                    else if !resumingSetup && !account.requiresAccessRecheck && !live.message.isEmpty && account.signedIn && !account.skydiveAccessDenied {
+                    else if !resumingSetup && !gate.requiresAccessRecheck && !live.message.isEmpty && gate.signedIn && !gate.skydiveAccessDenied {
                         Text(live.message).font(.subheadline).foregroundStyle(.secondary).padding(.top,14)
                     }
                 }
@@ -626,27 +645,32 @@ struct GlideHome: View {
                 }
                 if live.speech.playing {
                     Button("Stop speaking") { live.speech.interrupt() }.frame(minHeight:44)
-                } else if !live.active && account.signedIn && canStart && reconnect == nil && !showVPNWarning &&
-                    !account.skydiveAccessDenied && !account.needsAccessDecision && !account.requiresAccessRecheck {
-                    SpeakRepliesSwitch(speech: live.speech)
-                    if live.speech.enabled { ReplyVolumeWarning() }
+                } else if !live.active && gate.signedIn && canStart && reconnect == nil && !showVPNWarning &&
+                    !gate.skydiveAccessDenied && !gate.needsAccessDecision && !gate.requiresAccessRecheck {
+                    if provider == .chatGPT { SpeakRepliesSwitch(speech: live.speech) }
+                    if provider == .claude || live.speech.enabled { ReplyVolumeWarning() }
                 }
                 if live.active {
                     if live.speech.enabled { ReplyVolumeWarning() }
+                    if live.takesTypedRequests {
+                        TextField("Type a request",text:$typedRequest)
+                            .textFieldStyle(.roundedBorder).submitLabel(.send).frame(maxWidth:340).padding(.bottom,14)
+                            .onSubmit { live.request(typedRequest); typedRequest = "" }
+                    }
                     sessionControls
                 } else {
                     Button {
                         if prioritizeVPNCheck { model.checkVPNReachability() }
                         else if let reconnect { SkyPhoneAnalytics.gate(.blocked, reason:.restoreCancelled); reconnect.cancel() }
-                        else if account.busy { login?.cancel() }
+                        else if gate.busy { login?.cancel() }
                         else { beginSharing(fromShortcut:false) }
                     } label: {
                         HStack(spacing:10) {
-                            if prioritizeVPNCheck || account.skydiveAccessDenied {
+                            if prioritizeVPNCheck || gate.skydiveAccessDenied {
                                 Image(systemName:"arrow.clockwise").font(.title3.weight(.semibold))
-                            } else if account.availability == .unavailable {
+                            } else if gate.availability == .unavailable {
                                 Image(systemName:"person.crop.circle").font(.title3.weight(.semibold))
-                            } else if reconnect == nil && !account.busy && !account.needsAccessDecision && account.signedIn && canStart {
+                            } else if reconnect == nil && !gate.busy && !gate.needsAccessDecision && gate.signedIn && canStart {
                                 Image(systemName:"waveform").font(.title3.weight(.semibold))
                             }
                             Text(primaryTitle).font(.headline)
@@ -662,20 +686,20 @@ struct GlideHome: View {
                         }
                         .contentShape(Capsule())
                     }.buttonStyle(.plain).frame(maxWidth:380)
-                    .disabled(account.checkingAccess || needsInitialCheck || (prioritizeVPNCheck && model.checkingVPN))
+                    .disabled(gate.checkingAccess || needsInitialCheck || (prioritizeVPNCheck && model.checkingVPN))
                     if prioritizeVPNCheck {
                         Button("Try anyway") { beginSharing(fromShortcut:false) }
                             .frame(minHeight:44)
-                    } else if account.skydiveAccessDenied && !account.checkingAccess && !account.busy {
+                    } else if gate.skydiveAccessDenied && !gate.checkingAccess && !gate.busy {
                         Button("Switch ChatGPT account") {
                             SkyPhoneAnalytics.gate(.blocked, reason:.accessDenied)
                             confirmAccountSwitch = true
                         }.frame(minHeight:44)
-                    } else if account.needsAccessDecision && !account.checkingAccess {
-                        if account.availability == .unavailable {
+                    } else if gate.needsAccessDecision && !gate.checkingAccess {
+                        if gate.availability == .unavailable {
                             Button("Check again") { Task { await checkAccess(.retry) } }
                                 .frame(minHeight:44)
-                        } else if account.requiresAccessRecheck || account.accessFailure == .unauthorized {
+                        } else if gate.requiresAccessRecheck || account.accessFailure == .unauthorized {
                             Button("Switch ChatGPT account") { confirmAccountSwitch = true }
                                 .frame(minHeight:44)
                         } else {
@@ -699,23 +723,23 @@ struct GlideHome: View {
                 } else if connectedBeforeSetup {
                     Button("Use a different account") { confirmAccountSwitch = true }.frame(minHeight:44)
                 }
-                if !live.active && reconnect == nil && account.signedIn && canStart {
+                if !live.active && reconnect == nil && gate.signedIn && canStart {
                     Button("How to share your screen") { sharingGuide = true }.font(.footnote)
                 }
                 if live.streaming {
-                    Label(live.speech.speakerMuted ? "Sharing screen · Microphone paused" : "Sharing screen and microphone with OpenAI",systemImage:"dot.radiowaves.left.and.right")
+                    Label(live.speech.speakerMuted ? "Sharing screen · Microphone paused" : provider.sharingNotice,systemImage:"dot.radiowaves.left.and.right")
                         .font(.footnote).foregroundStyle(ink.opacity(0.75)).padding(.top,18)
-                } else if !live.active && account.signedIn && canStart && reconnect == nil && !account.skydiveAccessDenied && !account.needsAccessDecision {
+                } else if !live.active && gate.signedIn && canStart && reconnect == nil && !gate.skydiveAccessDenied && !gate.needsAccessDecision {
                     if showAccessConfirmation && live.issue == nil && !showVPNWarning {
                         accessConfirmation.padding(.top,18).transition(.opacity)
                     } else {
-                        Text(live.issue == nil && !showVPNWarning ? "Pause or stop anytime" : "ChatGPT can hear you and see your screen during a session.").font(.footnote).foregroundStyle(ink.opacity(0.67))
+                        Text(live.issue == nil && !showVPNWarning ? "Pause or stop anytime" : provider.sessionNotice).font(.footnote).foregroundStyle(ink.opacity(0.67))
                             .padding(.top,18)
                     }
                 }
                 Color.clear.frame(height:compact ? 12 : 30).accessibilityHidden(true)
             }.padding(.horizontal,24)
-            if offerSessionTest || choosingLogin || resumingSetup || connectedBeforeSetup || account.skydiveAccessDenied || account.needsAccessDecision || showVPNWarning || textSize.isAccessibilitySize || (UIDevice.current.userInterfaceIdiom == .pad && compact) {
+            if offerSessionTest || choosingLogin || resumingSetup || connectedBeforeSetup || gate.skydiveAccessDenied || gate.needsAccessDecision || showVPNWarning || textSize.isAccessibilitySize || (UIDevice.current.userInterfaceIdiom == .pad && compact) {
                 ScrollView { content.frame(minHeight:geo.size.height) }
                     .scrollBounceBehavior(.basedOnSize)
             } else {
@@ -723,8 +747,8 @@ struct GlideHome: View {
             }
         }
         .coordinateSpace(name:"home")
-        .task(id:account.availability) {
-            guard account.availability == .available else {
+        .task(id:gate.availability) {
+            guard gate.availability == .available else {
                 showAccessConfirmation = false
                 return
             }
@@ -839,7 +863,7 @@ struct GlideHome: View {
         }
         .sheet(isPresented:$settings) {
             SkydiveSettings(model:model,account:account,live:live)
-                .onDisappear { if !account.signedIn { problem = "" } }
+                .onDisappear { if !gate.signedIn { problem = "" } }
         }
         .sheet(isPresented:$localTest) { PhoneTapCheck(model:model) }
         .sheet(isPresented:$setup,onDismiss:{ finishingSetup = false }) {
@@ -847,14 +871,14 @@ struct GlideHome: View {
                 if finishingSetup {
                     NotificationSetup { setup = false }
                 } else {
-                    PhoneSetup(model:model,continueToNotifications:account.signedIn ? { finishingSetup = true } : nil)
+                    PhoneSetup(model:model,continueToNotifications:gate.signedIn ? { finishingSetup = true } : nil)
                 }
             }
         }
         .onChange(of:account.browserURL) { _, url in
             page = url.map { ApprovalPage(url:$0) }
         }
-        .onChange(of:account.busy) { _, busy in
+        .onChange(of:gate.busy) { _, busy in
             if !busy { page = nil }
         }
         .sheet(item:$page,onDismiss:{
@@ -888,7 +912,7 @@ struct GlideHome: View {
             Button("Start listening") { SkyPhoneAnalytics.gate(.consent); shortcutConsent = true; startSession() }
             Button("Cancel",role:.cancel) { SkyPhoneAnalytics.gate(.blocked, reason:.sharingCancelled) }
         } message: {
-            Text("Each shortcut run asks you to approve screen sharing. Once approved, OpenAI receives your microphone and entire screen, including visible notifications, until you pause or stop.")
+            Text(provider == .chatGPT ? "Each shortcut run asks you to approve screen sharing. Once approved, OpenAI receives your microphone and entire screen, including visible notifications, until you pause or stop." : "Each shortcut run asks you to approve screen sharing. While Claude works on a request, it receives images of your entire screen, including visible notifications.")
         }
         .onChange(of:SkydiveLaunch.shared.pending,initial:true) { _,_ in handleShortcut() }
         .onChange(of:phase,initial:true) { _, phase in
@@ -896,7 +920,7 @@ struct GlideHome: View {
                 live.returnedToApp()
                 SkyPhoneAnalytics.recordAppOpened()
                 account.restoreIfNeeded()
-                if needsInitialCheck && !account.checkingAccess {
+                if needsInitialCheck && !gate.checkingAccess {
                     Task {
                         guard needsInitialCheck else { return }
                         await checkAccess(.restored)
@@ -940,6 +964,8 @@ private struct SkydiveSettings: View {
     let model: ProbeModel
     let account: GlideAccount
     let live: GlideLive
+    @AppStorage(AssistantProvider.key) private var provider = AssistantProvider.claude
+    private var gate: AssistantGate { AssistantGate(provider:provider,account:account) }
     @Environment(\.dismiss) private var dismiss
     @AppStorage("skydive.shareConsent.v2") private var shortcutConsent = false
     @State private var confirmSignOut = false
@@ -982,16 +1008,19 @@ private struct SkydiveSettings: View {
             Form {
                 if live.streaming {
                     Section {
-                        Label("Sharing screen and microphone with OpenAI",systemImage:"dot.radiowaves.left.and.right")
+                        Label(provider.sharingNotice,systemImage:"dot.radiowaves.left.and.right")
                     }
                 }
                 Section {
+                    NavigationLink { AssistantSettingsView(sessionActive:live.active) } label: {
+                        settingLabel("Assistant", icon: "sparkles", color: .orange)
+                    }
                     Button { destination = .phone } label: {
                         settingLabel("Phone control", icon: "iphone", color: .blue, disclosure: true)
                     }
                     .buttonStyle(.plain)
-                    .disabled(live.active || account.skydiveAccessDenied || account.needsAccessDecision ||
-                              account.needsInitialCheck(returning:returning))
+                    .disabled(live.active || gate.skydiveAccessDenied || gate.needsAccessDecision ||
+                              gate.needsInitialCheck(returning:returning))
                     NavigationLink {
                         Form {
                             Section("Set up the Action Button") {
@@ -1001,7 +1030,7 @@ private struct SkydiveSettings: View {
                             }
                             Section {
                                 Text("Press and hold the Action Button to open SkyPhone. Unlock your iPhone if asked.")
-                                Text("Once set up, this starts sharing your screen and microphone with OpenAI. The shortcut asks for confirmation the first time.")
+                                Text("Once set up, this starts a session with your chosen assistant. The shortcut asks for confirmation the first time.")
                             }
                         }.navigationTitle("Action Button")
                     } label: {
@@ -1041,7 +1070,7 @@ private struct SkydiveSettings: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
-                if account.signedIn {
+                if gate.signedIn {
                     if shortcutConsent {
                         Section {
                             Button("Ask next time I use the shortcut") { shortcutConsent = false }
@@ -1049,12 +1078,12 @@ private struct SkydiveSettings: View {
                             Text("This only affects the Start SkyPhone shortcut. You still approve screen sharing each time.")
                         }
                     }
-                    Section {
+                    if provider == .chatGPT { Section {
                         Button("Sign out",role:.destructive) { confirmSignOut = true }
                             .disabled(live.active)
-                    }
+                    } }
                 }
-                if !configuredReviewCode.isEmpty && !account.signedIn {
+                if !configuredReviewCode.isEmpty && !gate.signedIn {
                     Section("Help") {
                         Button("Enter review code") {
                             reviewCode = ""

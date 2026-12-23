@@ -1,4 +1,6 @@
 import AVFoundation
+import CoreImage
+import ImageIO
 import UIKit
 import UserNotifications
 import CellUse
@@ -86,6 +88,12 @@ private final class Events: NSObject, RTCDataChannelDelegate {
     private static let ssl: Void = { RTCInitializeSSL() }()
     @ObservationIgnored private var capture: SkydiveAudio?
     @ObservationIgnored private var callFactory: RTCPeerConnectionFactory?
+    // Set only when an assistant other than the ChatGPT live call runs the session.
+    @ObservationIgnored private var voice: AssistantVoice?
+    @ObservationIgnored private var runner: AssistantRunner?
+    @ObservationIgnored private var assistantView: CVPixelBuffer?
+    @ObservationIgnored private var assistantIssue: GlideReport.Result?
+    var takesTypedRequests: Bool { streaming && runner != nil }
     private(set) var active = false
     private(set) var connected = false
     @ObservationIgnored private var recordedFirstPhoneAction = false
@@ -126,6 +134,8 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         note = next
         if let next, next.needsAlert, arrival != nil {
             lastServerReplyAt = start
+        }
+        if let next, next.needsAlert, arrival != nil, voice == nil {
             let session = generation
             var mutedByReply = false
             speech.say(next.text) { [weak self, weak track = microphone] muted in
@@ -365,13 +375,17 @@ private final class Events: NSObject, RTCDataChannelDelegate {
             if !speech.enabled && AVAudioSession.sharedInstance().category == .record { try PhoneMic.activate() }
             else { try Self.activateAudio() }
         } catch { audioFailed(); return }
-        microphone?.isEnabled = true
-        guard capture?.startCapture() == true else {
-            recordInput()
-            audioFailed()
-            return
+        if let voice {
+            do { try voice.start() } catch { audioFailed(); return }
+        } else {
+            microphone?.isEnabled = true
+            guard capture?.startCapture() == true else {
+                recordInput()
+                audioFailed()
+                return
+            }
+            speech.begin()
         }
-        speech.begin()
         diagnostics.sharing(true)
         acceptingNotesSince = ProcessInfo.processInfo.systemUptime
         issue = nil
@@ -402,6 +416,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         audioReady = false
         quietInput = false
         message = "Starting the microphone…"
+        if let voice { monitorVoice(voice); return }
         guard let pc = peer else { return }
         audioMonitor = Task {
             var health = AudioHealth(now:ProcessInfo.processInfo.systemUptime)
@@ -493,6 +508,38 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         }
     }
 
+    private func monitorVoice(_ voice: AssistantVoice) {
+        audioMonitor = Task {
+            var last = voice.stats.buffers
+            var changed = ProcessInfo.processInfo.systemUptime
+            var restarted = false
+            while !Task.isCancelled && streaming {
+                do { try await Task.sleep(for:.milliseconds(250)) } catch { return }
+                guard !Task.isCancelled, streaming, self.voice === voice else { return }
+                if AVAudioApplication.shared.isInputMuted { pauseForMutedInput(); return }
+                let now = ProcessInfo.processInfo.systemUptime
+                let stats = voice.stats
+                if stats.buffers != last {
+                    last = stats.buffers
+                    changed = now
+                    if !audioReady && stats.signal {
+                        diagnostics.firstSound()
+                        audioReady = true
+                        if note == nil { activity.update(.sharing) }
+                        message = "What would you like to do?"
+                    }
+                } else if now - changed > 4 {
+                    // A route change can stop the input. Rebuild it once.
+                    guard !restarted else { audioFailed(); return }
+                    restarted = true
+                    changed = now
+                    diagnostics.restartedAudio()
+                    do { try Self.activateAudio(); try voice.start() } catch { audioFailed(); return }
+                }
+            }
+        }
+    }
+
     private func audioFailed() {
         connection.stage = .audioStream
         stop("The microphone stopped sending audio. Start a new session to retry.", .connectionFailed)
@@ -509,6 +556,8 @@ private final class Events: NSObject, RTCDataChannelDelegate {
     func pause() {
         guard streaming else { return }
         speech.finish()
+        runner?.cancel()
+        voice?.stop()
         launcher.cancelLaunch()
         transition = UUID()
         cancelContact()
@@ -557,6 +606,11 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         displayCapture = nil
         displayCaptureFrame = nil
         speech.finish()
+        runner?.cancel()
+        runner = nil
+        voice?.stop()
+        voice = nil
+        assistantView = nil
         launcher.cancelLaunch()
         if let audioObserver { NotificationCenter.default.removeObserver(audioObserver) }
         audioObserver = nil
@@ -618,7 +672,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         if !active { message = "" }
     }
 
-    func start(_ model: ProbeModel, _ account: GlideAccount, meter: Task<AccountUsage?,Never>, tappedAt: Double) {
+    func start(_ model: ProbeModel, _ account: GlideAccount, meter: Task<AccountUsage?,Never>, tappedAt: Double, assistant: AssistantSetup? = nil) {
         guard !active, model.readyToStream, let session = model.session,
               let geometry = model.latestFrame?.glideGeometry else {
             SkyPhoneAnalytics.gate(.blocked, reason:.screenUnavailable)
@@ -640,7 +694,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         let id = generation
         feedback = NavigationFeedback()
         diagnostics.start(at:origin,tappedAt:tappedAt)
-        usageAccount = account
+        usageAccount = assistant == nil ? account : nil
         diagnostics.measureStart(meter)
         let trace = SessionConnection()
         connection = trace
@@ -705,12 +759,15 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                     leftApp = false
                     try Task.checkCancellation()
                 }
-                try await connect(model,account,trace)
+                if let assistant { try await connectAssistant(model,assistant,trace) }
+                else { try await connect(model,account,trace) }
             } catch {
                 guard generation == id else { return }
                 trace.record(error)
                 if awaitingPicker {
                     stop("Screen sharing unavailable. Dismiss the panel and tap Start sharing to try again.", .setupInterrupted)
+                } else if assistant != nil {
+                    stop(error.localizedDescription, failure)
                 } else if trace.answerTimedOut {
                     stop("ChatGPT took too long to respond. Your pairing is saved. Tap Start sharing to try again.", failure)
                 } else if ChatGPTReachability.isNetworkFailure(error) {
@@ -804,6 +861,30 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         SkyPhoneAnalytics.trackSessionMilestone(.sessionConnected,elapsed:ProcessInfo.processInfo.systemUptime-origin,trace:trace)
         resume(model)
         try Task.checkCancellation()
+        sendScreen(model, channelOpen: { data.readyState == .open }) { pixel in
+            let rtc = RTCVideoFrame(buffer:RTCCVPixelBuffer(pixelBuffer:pixel),rotation:._0,
+                timeStampNs:Int64(ProcessInfo.processInfo.systemUptime*1e9))
+            source.capturer(capturer,didCapture:rtc)
+        }
+        feedbackPump = Task(priority:.userInitiated) { [weak self] in
+            for await item in listener.feedbackStream {
+                guard !Task.isCancelled, let self else { return }
+                self.receiveFastFeedback(item.feedback,arrival:item.arrival)
+            }
+        }
+        for await bytes in listener.stream {
+            try Task.checkCancellation()
+            guard lease === inputLease, lease.begin() else { throw CancellationError() }
+            defer { lease.complete() }
+            try await receive(bytes.data,model,arrival:bytes.arrival)
+        }
+        try Task.checkCancellation()
+        stop("Channel closed.", .channelClosed)
+    }
+
+    // Validated screen frames go to whichever assistant runs the session.
+    private func sendScreen(_ model: ProbeModel, channelOpen: @escaping @MainActor () -> Bool,
+                            publish: @escaping @MainActor (CVPixelBuffer) -> Void) {
         var renderer = SkydiveRenderer(width:cursor.width,height:cursor.height)
         let (signals,signal) = AsyncStream<Void>.makeStream(bufferingPolicy:.bufferingNewest(1))
         model.liveFrameSignal = signal
@@ -858,7 +939,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                 }
                 let state = GlideControlState.evaluate(
                     sameDevice: device != nil && model.session?.id == device?.id,
-                    channelOpen: data.readyState == .open,
+                    channelOpen: channelOpen(),
                     background: streaming && leftApp == model.backgrounded && Date() > shareAfter,
                     inputReady: model.inputReady,
                     freshFrame: frame.map { valid($0) && $0.metadata.receivedAt > shareAfter } ?? false)
@@ -877,8 +958,8 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                                  leftApp == model.backgrounded && (frame == nil || frame.map(valid) == false))
                 switch state {
                 case .disconnected:
-                    stop(data.readyState == .open ? "Phone control disconnected." : "Live channel closed.",
-                         data.readyState == .open ? .phoneDisconnected : .channelClosed)
+                    stop(channelOpen() ? "Phone control disconnected." : "Live channel closed.",
+                         channelOpen() ? .phoneDisconnected : .channelClosed)
                     return
                 case .paused:
                     // A late frame must not erase the cursor between down and up.
@@ -914,7 +995,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                     guard !Task.isCancelled, before == transition, streaming,
                           leftApp == model.backgrounded, stamp > shareAfter,
                           model.inputReady, model.session?.id == device?.id,
-                          data.readyState == .open, valid(f), model.latestFrame.map(valid) == true else { continue }
+                          channelOpen(), valid(f), model.latestFrame.map(valid) == true else { continue }
                     guard !actionInFlight, pending == feedback.pending, stamp > lastAction, let result else { continue }
                     pacing.rendered(duplicate:result.duplicate)
                     if pending != nil {
@@ -934,9 +1015,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                     processed = stamp
                     diagnostics.render(since:started,skipped:false)
                     publishedSample = result.sample
-                    let rtc = RTCVideoFrame(buffer:RTCCVPixelBuffer(pixelBuffer:pixel),rotation:._0,
-                        timeStampNs:Int64(ProcessInfo.processInfo.systemUptime*1e9))
-                    source.capturer(capturer,didCapture:rtc)
+                    publish(pixel)
                     if let lift = feedback.pending {
                         confirmedAction = lift
                         confirmation = nil
@@ -949,20 +1028,6 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                 }
             }
         }
-        feedbackPump = Task(priority:.userInitiated) { [weak self] in
-            for await item in listener.feedbackStream {
-                guard !Task.isCancelled, let self else { return }
-                self.receiveFastFeedback(item.feedback,arrival:item.arrival)
-            }
-        }
-        for await bytes in listener.stream {
-            try Task.checkCancellation()
-            guard lease === inputLease, lease.begin() else { throw CancellationError() }
-            defer { lease.complete() }
-            try await receive(bytes.data,model,arrival:bytes.arrival)
-        }
-        try Task.checkCancellation()
-        stop("Channel closed.", .channelClosed)
     }
 
     private func receiveFastFeedback(_ feedback: FastFeedback, arrival: Double) {
@@ -1271,6 +1336,18 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                     shareAfter = lastAction
                     frameTime = .distantPast
                     cursor = GlideCursor(width:cursor.width,height:cursor.height)
+                } else if GlideCursor.requestsReturn(body) {
+                    issue = checking ? .safetyCheck : .inputUnavailable
+                    guard !checking, leftApp, model.backgrounded, let device, model.session?.id == device.id,
+                          model.inputReady, frameTime > lastAction,
+                          GlideControlState.captureIsFresh(frameTime,now:Date()),
+                          model.latestFrame.map(valid) == true else { throw GlideError("Keyboard unavailable.") }
+                    issue = .deliveryFailed
+                    actionInFlight = true
+                    defer { actionInFlight = false }
+                    try await KeyRelease.send { try await device.command(.keyTap(.return, modifiers: [])) }
+                    try Task.checkCancellation()
+                    inputs += 1; lastAction = Date()
                 } else if let action = try cursor.decode(body) {
                     issue = checking ? .safetyCheck : .inputUnavailable
                     guard !checking, let device, frameTime > lastAction,
@@ -1390,7 +1467,8 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                     }
                 }
                 diagnostics.record(actionKind,issue,since:began,arrival:arrival,scroll:scrollStep,link:linkPath,pickupMs:pickupMs,serviceMs:serviceMs)
-                if streaming && arrival >= acceptingNotesSince && !checking {
+                assistantIssue = issue
+                if runner == nil && streaming && arrival >= acceptingNotesSince && !checking {
                     switch issue {
                     case .unsupported,
                          .invalidAction where actionKind != .click:
@@ -1413,5 +1491,113 @@ private final class Events: NSObject, RTCDataChannelDelegate {
             receipt["timestamp"] = Int((ProcessInfo.processInfo.systemUptime-origin)*1e6)
             receipts[id] = receipt; replies?.append(receipt)
         }
+    }
+}
+
+// MARK: - Assistants that run on this iPhone
+
+extension GlideLive: AssistantHost {
+    private func connectAssistant(_ model: ProbeModel, _ setup: AssistantSetup, _ trace: SessionConnection) async throws {
+        trace.stage = .audioSession
+        guard await AssistantVoice.authorize() else { throw GlideError("Allow speech recognition in Settings.") }
+        try Task.checkCancellation()
+        try Self.activateAudio()
+        let voice = try AssistantVoice(language:setup.language,speaks:setup.speaks)
+        let runner = AssistantRunner(brain:setup.brain,host:self)
+        voice.onUtterance = { [weak runner] text in runner?.hear(text) }
+        self.voice = voice
+        self.runner = runner
+        activity.setBackgrounded(leftApp)
+        activity.start()
+        model.clearVPNWarning()
+        diagnostics.connected()
+        connected = true
+        resume(model)
+        try Task.checkCancellation()
+        sendScreen(model, channelOpen: { true }) { [weak self] pixel in self?.assistantView = pixel }
+    }
+
+    func request(_ text: String) {
+        guard streaming else { return }
+        runner?.hear(text)
+    }
+
+    // The next command must be based on a view published after the last input.
+    private func waitForView() async throws {
+        let session = generation
+        let deadline = ContinuousClock.now.advanced(by:.seconds(8))
+        while true {
+            try Task.checkCancellation()
+            guard streaming, generation == session else { throw CancellationError() }
+            if inputSince <= ProcessInfo.processInfo.systemUptime, feedback.pending == nil, !actionInFlight,
+               assistantView != nil, frameTime > max(lastAction,shareAfter),
+               GlideControlState.captureIsFresh(frameTime,now:Date()) { return }
+            guard ContinuousClock.now < deadline else {
+                throw AssistantError("I can’t see the screen right now. Keep your iPhone unlocked and try again.")
+            }
+            try await Task.sleep(for:.milliseconds(20))
+        }
+    }
+
+    func assistantScreen() async throws -> AssistantScreen {
+        try await waitForView()
+        guard let pixel = assistantView else { throw CancellationError() }
+        let view = transition, inside = !leftApp
+        guard let jpeg = await AssistantImage.jpeg(pixel) else { throw AssistantError("I couldn’t read the screen.") }
+        return AssistantScreen(id:view,jpeg:jpeg,width:CVPixelBufferGetWidth(pixel),height:CVPixelBufferGetHeight(pixel),
+                               insideAssistant:inside)
+    }
+
+    func perform(_ command: AssistantCommand, view: UUID?) async throws -> (ok: Bool, detail: String) {
+        guard let model = frameModel else { throw CancellationError() }
+        try await waitForView()
+        guard view == nil || view == transition else { return (false,"The screen changed before this ran. Look again.") }
+        let id = UUID().uuidString
+        let event: [String:Any] = ["type":"computer.commands",
+                                   "updates":[["op":"ready","command_id":id,"command":command.wire] as [String:Any]]]
+        let bytes = try JSONSerialization.data(withJSONObject:event)
+        let lease = inputLease, session = generation
+        guard lease.begin() else { throw CancellationError() }
+        defer { lease.complete() }
+        assistantIssue = nil
+        try await receive(bytes,model,arrival:ProcessInfo.processInfo.systemUptime)
+        try Task.checkCancellation()
+        guard generation == session else { throw CancellationError() }
+        if receipts[id]?["status"] as? String == "succeeded" { return (true,"Done.") }
+        if case .openApp(let name) = command {
+            return (false,"Couldn’t open \(name) directly. Look for it on the Home Screen or in Search.")
+        }
+        return switch assistantIssue {
+        case .noVisibleChange: (false,"Nothing visible changed.")
+        case .invalidAction: (false,"That isn’t possible here. Touches have to stay between 6% and 94% of the screen height.")
+        case .oldView, .screenChanged, .contextChanged: (false,"The screen changed before this ran. Look again.")
+        default: (false,"The iPhone didn’t accept this input.")
+        }
+    }
+
+    func tell(_ note: SessionNote) {
+        guard streaming else { return }
+        guard note.needsAlert else { display(note); return }
+        display(note,arrival:ProcessInfo.processInfo.systemUptime)
+        ReplyInbox.shared.receive(SavedReply(id:UUID(),date:Date(),note:note))
+        voice?.say(note.text)
+    }
+
+    func hush() { voice?.hush() }
+    func endFromVoice() { stop("Session ended.", .hangup) }
+}
+
+private enum AssistantImage {
+    private struct Pixels: @unchecked Sendable { let buffer: CVPixelBuffer }
+    // iOS stops GPU work in the background, so render on the CPU.
+    private static let context = CIContext(options:[.useSoftwareRenderer:true,.cacheIntermediates:false])
+
+    static func jpeg(_ buffer: CVPixelBuffer) async -> Data? {
+        let pixels = Pixels(buffer:buffer)
+        return await Task.detached(priority:.userInitiated) {
+            guard let space = CGColorSpace(name:CGColorSpace.sRGB) else { return nil }
+            let quality = CIImageRepresentationOption(rawValue:kCGImageDestinationLossyCompressionQuality as String)
+            return context.jpegRepresentation(of:CIImage(cvPixelBuffer:pixels.buffer),colorSpace:space,options:[quality:0.7])
+        }.value
     }
 }

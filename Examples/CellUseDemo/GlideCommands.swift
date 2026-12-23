@@ -49,6 +49,11 @@ struct GlideCursor {
         }
     }
 
+    static func requestsReturn(_ command: [String:Any]) -> Bool {
+        command["type"] as? String == "computer.press" && (command["key"] as? String)?.lowercased() == "return" &&
+            (command["modifiers"] as? [Any] ?? []).isEmpty
+    }
+
     // A desktop drag can span several server messages, including a long hold
     // without movement. Keep a physical contact down across those messages.
     mutating func contact(_ command: [String:Any]) throws -> [PhoneInputEvent]? {

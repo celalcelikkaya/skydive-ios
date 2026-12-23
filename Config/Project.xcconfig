@@ -1,4 +1,4 @@
-PROBE_BUNDLE_ID = com.raynan.celluse
+PROBE_BUNDLE_ID = com.celalcelikkaya.skyphone
 PROBE_TEAM =
 SKYPHONE_MIXPANEL_TOKEN =
 SKYPHONE_MIXPANEL_REGION = US

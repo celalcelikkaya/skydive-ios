@@ -1,6 +1,11 @@
 name: Validate cell-use
 on:
   workflow_dispatch:
+    inputs:
+      free_signing:
+        description: Leave out features that need a paid Apple account
+        type: boolean
+        default: true
   push:
     branches: [main]
     paths:
@@ -44,6 +49,9 @@ jobs:
             sh /tmp/rustup-init.sh -y --profile minimal --no-modify-path
           fi
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Configure for a free Apple account
+        if: inputs.free_signing
+        run: python3 Scripts/configure-free-signing.py
       - run: bash Scripts/build-macos.sh
       - name: Preserve synthetic OCR fixture on failure
         if: failure()

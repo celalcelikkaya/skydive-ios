@@ -20,6 +20,15 @@ public final class CellUseTunnelController {
     }
 
     private var sharedRoute: ExistingLocalRoute.Route?
+    /// False in builds signed without the packet tunnel extension.
+    public static let bundlesProvider: Bool = {
+        guard let folder = Bundle.main.builtInPlugInsURL,
+              let items = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) else { return false }
+        return items.contains { url in
+            let info = Bundle(url: url)?.infoDictionary?["NSExtension"] as? [String: Any]
+            return info?["NSExtensionPointIdentifier"] as? String == "com.apple.networkextension.packet-tunnel"
+        }
+    }()
     public var usingExistingRoute: Bool { sharedRoute != nil }
     public var status: NEVPNStatus {
         if let sharedRoute { return ExistingLocalRoute.current() == sharedRoute ? .connected : .disconnected }
@@ -38,6 +47,15 @@ public final class CellUseTunnelController {
         defer { busy = false }
 
         sharedRoute = nil
+        // Without the bundled provider, another app has to supply the route.
+        guard Self.bundlesProvider else {
+            guard configuration == .standard, let route = await ExistingLocalRoute.verify() else {
+                throw TunnelError.connectionStopped
+            }
+            try checkCancellation()
+            sharedRoute = route
+            return
+        }
         let saved = try await NETunnelProviderManager.loadAllFromPreferences()
         try checkCancellation()
         let matches = saved.filter {

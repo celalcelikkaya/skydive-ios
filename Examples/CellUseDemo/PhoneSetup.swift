@@ -1,4 +1,5 @@
 import DeviceHubMedia
+import CellUseTunnel
 import SwiftUI
 import DeviceHubClient
 import DeviceHubCore
@@ -25,7 +26,9 @@ enum PhoneSetupRecovery: String {
     var guidance: String {
         switch self {
         case .none: ""
-        case .vpn: "SkyPhone needs a local connection for phone control. Resume setup to review the VPN request."
+        case .vpn: CellUseTunnelController.bundlesProvider
+            ? "SkyPhone needs a local connection for phone control. Resume setup to review the VPN request."
+            : "SkyPhone needs a local connection for phone control. Open LocalDevVPN, tap Connect, then resume setup."
         case .verification: "SkyPhone found this iPhone but couldn’t verify the connection. Keep it unlocked with Wi-Fi on and reconnect using your saved pairing."
         case .pairAgain: "This iPhone rejected the saved pairing. Pair again in Developer Mode."
         }
@@ -391,7 +394,11 @@ struct PhoneSetup: View {
             developerModeInstructions
         case .welcome, .starting:
             VStack(spacing:18) {
-                item("shield","VPN configuration","Tap Allow if asked to set up local phone control.")
+                if CellUseTunnelController.bundlesProvider {
+                    item("shield","VPN configuration","Tap Allow if asked to set up local phone control.")
+                } else {
+                    item("shield","LocalDevVPN","Connect it first. This version uses it for local phone control.")
+                }
                 item("network","Local network","Tap Allow so SkyPhone can find this iPhone.")
             }.card()
         case .reveal where discoveryStatus == .denied:
@@ -836,7 +843,9 @@ struct PhoneSetup: View {
                 if !Task.isCancelled {
                     if recovery == .none { recovery = .vpn }
                     journey.record(.blocked(.vpnFailed))
-                    fail(wifi.path == .unavailable
+                    fail(!CellUseTunnelController.bundlesProvider
+                         ? "SkyPhone couldn’t find the local connection. Join Wi-Fi, open LocalDevVPN and tap Connect, then try again."
+                         : wifi.path == .unavailable
                          ? "SkyPhone couldn’t connect. Join a network in Settings → Wi-Fi, then tap Try again. Tap Allow if asked to add the VPN."
                          : "SkyPhone couldn’t connect. Try again and tap Allow if asked to add a VPN configuration. If your VPN is required, check with your provider or IT team.")
                 }
