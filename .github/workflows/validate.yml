@@ -7,7 +7,7 @@ on:
         type: boolean
         default: true
   push:
-    branches: [main]
+    branches: [main, 'feat/**', 'fix/**']
     paths:
       - Runtime/**
       - Examples/**
@@ -37,7 +37,7 @@ jobs:
   ios-build:
     # Compile on GitHub's documented Xcode 27 preview image; no signing secrets.
     # Deliberately opt-in because macOS minutes may count against the account.
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref != 'refs/heads/main')
     runs-on: xcode-27
     steps:
       - uses: actions/checkout@v4
@@ -50,7 +50,7 @@ jobs:
           fi
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Configure for a free Apple account
-        if: inputs.free_signing
+        if: github.event_name == 'push' || inputs.free_signing
         run: python3 Scripts/configure-free-signing.py
       - run: bash Scripts/build-macos.sh
       - name: Preserve synthetic OCR fixture on failure
