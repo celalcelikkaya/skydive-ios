@@ -89,7 +89,7 @@ import Vision
         answer = nil
     }
 
-    private func timed<T>(_ name: String, _ body: () async throws -> T) async rethrows -> T {
+    private func timed<T>(_ name: String, _ body: @MainActor () async throws -> T) async rethrows -> T {
         let start = ContinuousClock.now
         defer {
             let spent = start.duration(to: .now).components

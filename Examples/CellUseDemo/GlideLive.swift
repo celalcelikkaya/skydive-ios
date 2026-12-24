@@ -1592,7 +1592,8 @@ private enum AssistantImage {
     // iOS stops GPU work in the background, so render on the CPU.
     private static let context = CIContext(options:[.useSoftwareRenderer:true,.cacheIntermediates:false])
 
-    static func jpeg(_ buffer: CVPixelBuffer) async -> Data? {
+    // Stay with the caller, then hand the buffer over in its Sendable wrapper.
+    @MainActor static func jpeg(_ buffer: CVPixelBuffer) async -> Data? {
         let pixels = Pixels(buffer:buffer)
         return await Task.detached(priority:.userInitiated) {
             guard let space = CGColorSpace(name:CGColorSpace.sRGB) else { return nil }
