@@ -21,7 +21,7 @@ public final class CellUseTunnelController {
 
     private var sharedRoute: ExistingLocalRoute.Route?
     /// False in builds signed without the packet tunnel extension.
-    public static let bundlesProvider: Bool = {
+    public nonisolated static let bundlesProvider: Bool = {
         guard let folder = Bundle.main.builtInPlugInsURL,
               let items = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) else { return false }
         return items.contains { url in
